@@ -1,8 +1,17 @@
-on: [push]
+on:
+  push:
+    branches: [master]
+    paths: ['bin/**', 'conftest/**', 'examples/**', 'lib/**', 'rules/**', 'tests/**', 'scripts/**', '.github/workflows/main.yml']
+  pull_request:
+    paths: ['bin/**', 'conftest/**', 'examples/**', 'lib/**', 'rules/**', 'tests/**', 'scripts/**', '.github/workflows/main.yml']
+
+permissions:
+  contents: read
 
 jobs:
   opa_test_job:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, hp]
+    timeout-minutes: 10
     name: OPA test
     steps:
     - uses: actions/checkout@master
