@@ -10,9 +10,10 @@ reviewer decisions.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 from typing import Any
 
-from src.audit import append_audit, read_audit, record_audit
+from src.audit import append_audit, read_audit
 from src.publication import PublicationService
 from src.review_pipeline import digest, read_entity, write_entity
 
@@ -22,6 +23,8 @@ def _now() -> str:
 
 
 class GovernanceService:
+    _RELEASE_PAGE_SIZE = 500
+
     def __init__(self, store):
         self.store = store
 
@@ -71,25 +74,42 @@ class GovernanceService:
             raise ValueError("A revocation reason is required.")
         key = (tenant_id, project_id)
         with self.store._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             PublicationService._role(db, key, user, ["reviewer", "admin"])
-        payload = self.store.get("evidence", tenant_id, project_id, evidence_id)
-        if not payload:
-            raise ValueError("Evidence not found.")
-        payload.update(source_use_decision="blocked", eligibility_status="ineligible",
-                       revocation={"reason": reason.strip(), "by": user, "at": _now()})
-        self.store.put("evidence", tenant_id, project_id, evidence_id, payload)  # also updates FTS
-        affected = []
-        for release in self.store.list("release", tenant_id, project_id, limit=1000):
-            if release.get("is_withdrawn"):
-                continue
-            artifact = self.store.get("release_artifact", tenant_id, project_id, release["release_id"])
-            if artifact and any(e.get("evidence_id") == evidence_id
-                                for e in artifact["bundle"].get("evidence", [])):
-                affected.append(release["release_id"])
-        record_audit(self.store, (tenant_id, project_id, payload["run_id"]), user,
-                     "evidence.revoked", evidence_id,
-                     {"reason": reason.strip(), "affected_releases": affected})
-        return {"evidence_id": evidence_id, "affected_releases": affected}
+            payload = read_entity(db, "evidence", key, evidence_id)
+            if not payload:
+                raise ValueError("Evidence not found.")
+            payload.update(source_use_decision="blocked", eligibility_status="ineligible",
+                           revocation={"reason": reason.strip(), "by": user, "at": _now()})
+            write_entity(db, "evidence", key, evidence_id, payload)
+            if getattr(self.store, "fts_enabled", False):
+                self.store._index_evidence(db, payload)
+            affected = []
+            offset = 0
+            page_size = self._RELEASE_PAGE_SIZE
+            while True:
+                rows = db.execute(
+                    "SELECT payload FROM entities WHERE kind='release' AND tenant_id=? AND project_id=? "
+                    "ORDER BY updated_at DESC, entity_id LIMIT ? OFFSET ?",
+                    (tenant_id, project_id, page_size, offset),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    release = json.loads(row[0])
+                    if release.get("is_withdrawn"):
+                        continue
+                    artifact = read_entity(db, "release_artifact", key, release["release_id"])
+                    if artifact and any(e.get("evidence_id") == evidence_id
+                                        for e in artifact["bundle"].get("evidence", [])):
+                        affected.append(release["release_id"])
+                if len(rows) < page_size:
+                    break
+                offset += len(rows)
+            append_audit(db, (tenant_id, project_id, payload["run_id"]), user,
+                         "evidence.revoked", evidence_id,
+                         {"reason": reason.strip(), "affected_releases": affected})
+            return {"evidence_id": evidence_id, "affected_releases": affected}
 
     def provenance(self, tenant_id: str, project_id: str, release_id: str) -> dict[str, Any]:
         """Reproduce claim -> cited passage -> review -> approval for a release."""

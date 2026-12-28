@@ -234,6 +234,41 @@ def test_revocation_requires_reviewer_or_admin_reason_and_existing_evidence(tmp_
         service.revoke_evidence(KEY[0], KEY[1], 'reviewer', 'E-NOPE', 'Reason.')
 
 
+def test_revoke_evidence_is_atomic_on_audit_failure(tmp_path, monkeypatch):
+    store, _ = approved(tmp_path)
+    import src.governance as gov_mod
+
+    def boom(*args, **kwargs):
+        raise RuntimeError('audit write failed')
+
+    monkeypatch.setattr(gov_mod, 'append_audit', boom)
+    with pytest.raises(RuntimeError, match='audit write failed'):
+        GovernanceService(store).revoke_evidence(KEY[0], KEY[1], 'reviewer', 'E1', 'Retracted.')
+    ev = store.get('evidence', *KEY[:2], 'E1')
+    assert ev['source_use_decision'] == 'allowed'
+    assert ev['eligibility_status'] == 'eligible'
+    assert 'revocation' not in ev
+    assert read_audit(store, *KEY[:2], KEY[2])['events'][-1]['action'] != 'evidence.revoked'
+
+
+def test_revoke_evidence_paginates_past_page_size(tmp_path, monkeypatch):
+    store, _, first_release = released(tmp_path)
+    first_artifact = store.get('release_artifact', *KEY[:2], first_release['release_id'])
+    extra_ids = []
+    for i in range(5):
+        rid = f'REL-EXTRA-{i}'
+        store.put('release', *KEY[:2], rid, {**first_release, 'release_id': rid})
+        store.put('release_artifact', *KEY[:2], rid, first_artifact)
+        extra_ids.append(rid)
+    monkeypatch.setattr(GovernanceService, '_RELEASE_PAGE_SIZE', 2)
+    result = GovernanceService(store).revoke_evidence(KEY[0], KEY[1], 'admin', 'E1', 'Retracted.')
+    assert set(result['affected_releases']) == {first_release['release_id'], *extra_ids}
+    audit = read_audit(store, *KEY[:2], KEY[2])
+    assert audit['chain_valid']
+    assert audit['events'][-1]['action'] == 'evidence.revoked'
+    assert set(audit['events'][-1]['detail']['affected_releases']) == {first_release['release_id'], *extra_ids}
+
+
 # ------------------------------------------------------------------ withdrawal and tombstone
 
 def test_withdrawal_is_a_transactional_tombstone(tmp_path):
